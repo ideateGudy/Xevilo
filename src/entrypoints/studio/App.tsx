@@ -631,7 +631,9 @@ export default function App() {
                 width: store.aspectRatio === '9:16' ? 'min(420px, 100%)' : '100%',
                 maxWidth: store.aspectRatio === '1:1' ? '640px' : '960px',
                 maxHeight: '100%',
-                padding: `${store.padding}px`,
+                padding: store.slots.some((s) => s.device === 'full-screen')
+                  ? '0px'
+                  : `${store.padding}px`,
                 borderRadius: '16px',
                 gap: `${store.deviceGap}px`,
               }}

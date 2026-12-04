@@ -119,6 +119,14 @@ function drawDeviceAndVideo(
   const fx = boxX + (boxW - fw) / 2;
   const fy = boxY + (boxH - fh) / 2;
 
+  if (device === 'full-screen') {
+    const scale = Math.min(boxW / vw, boxH / vh);
+    const dw = vw * scale;
+    const dh = vh * scale;
+    ctx.drawImage(video, boxX + (boxW - dw) / 2, boxY + (boxH - dh) / 2, dw, dh);
+    return;
+  }
+
   if (device === 'none') {
     const scale = Math.min(boxW / vw, boxH / vh);
     const dw = vw * scale;
@@ -300,9 +308,10 @@ export async function exportStudioToMp4(options: {
       bgImage,
     );
     if (activeSlots.length > 0) {
+      const hasFullScreen = activeSlots.some((s) => s.device === 'full-screen');
       const count = activeSlots.length;
-      const pad = Math.round(encW * 0.06);
-      const gap = Math.round(encW * 0.03);
+      const pad = hasFullScreen ? 0 : Math.round(encW * 0.06);
+      const gap = hasFullScreen ? 0 : Math.round(encW * 0.03);
       const slotW = (encW - pad * 2 - gap * (count - 1)) / count;
       const slotH = encH - pad * 2;
       activeSlots.forEach((slot, i) => {
@@ -322,18 +331,17 @@ export async function exportStudioToMp4(options: {
     }
   });
 
-  // Use WebCodecs + mp4-muxer only when there is no audio to mux
-  const hasAnyAudio = Boolean(musicUrl) || videoAudioTracks.length > 0;
+  // Always prefer WebCodecs (H.264 + AAC) + mp4-muxer for WhatsApp/mobile-compatible MP4
   const encoderConfig: VideoEncoderConfig = {
-    codec: 'avc1.4d002a',
+    codec: 'avc1.42001f',
     width: encW,
     height: encH,
-    bitrate: resolution === '4k' ? 20_000_000 : 10_000_000,
+    bitrate: resolution === '4k' ? 20_000_000 : 8_000_000,
     framerate: 30,
   };
 
   let canUseWebCodecs = false;
-  if (!hasAnyAudio && typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined') {
+  if (typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined') {
     try {
       const support = await VideoEncoder.isConfigSupported(encoderConfig);
       canUseWebCodecs = Boolean(support.supported);
@@ -346,9 +354,60 @@ export async function exportStudioToMp4(options: {
     try {
       const fps = 30;
       const totalFrames = Math.ceil(totalSec * fps);
+      const sampleRate = 48000;
+      const channels = 2;
+
+      // Mix recorded video audio + optional background music offline into 48kHz stereo PCM
+      let mixedAudioBuffer: AudioBuffer | null = null;
+      const hasAudioSources = Boolean(musicUrl) || videoAudioTracks.length > 0;
+      if (hasAudioSources && typeof AudioEncoder !== 'undefined') {
+        try {
+          const offline = new OfflineAudioContext(
+            channels,
+            Math.ceil(totalSec * sampleRate),
+            sampleRate,
+          );
+
+          if (musicUrl) {
+            const resp = await fetch(musicUrl);
+            const arr = await resp.arrayBuffer();
+            const decoded = await offline.decodeAudioData(arr);
+            const src = offline.createBufferSource();
+            src.buffer = decoded;
+            src.loop = true;
+            const gain = offline.createGain();
+            gain.gain.value = musicVolume;
+            src.connect(gain);
+            gain.connect(offline.destination);
+            src.start(0);
+          }
+
+          if (activeSlots[0]?.video?.src) {
+            try {
+              const vResp = await fetch(activeSlots[0].video.src);
+              const vArr = await vResp.arrayBuffer();
+              const vDecoded = await offline.decodeAudioData(vArr);
+              const vSrc = offline.createBufferSource();
+              vSrc.buffer = vDecoded;
+              vSrc.connect(offline.destination);
+              vSrc.start(0, trimStartSec);
+            } catch {
+              // Video may have no audio track
+            }
+          }
+
+          mixedAudioBuffer = await offline.startRendering();
+        } catch {
+          mixedAudioBuffer = null;
+        }
+      }
+
       const muxer = new Muxer({
         target: new ArrayBufferTarget(),
         video: { codec: 'avc', width: encW, height: encH },
+        ...(mixedAudioBuffer
+          ? { audio: { codec: 'aac', numberOfChannels: channels, sampleRate } }
+          : {}),
         fastStart: 'in-memory',
       });
 
@@ -356,8 +415,42 @@ export async function exportStudioToMp4(options: {
         output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
         error: () => {},
       });
-
       encoder.configure(encoderConfig);
+
+      let audioEncoder: AudioEncoder | null = null;
+      if (mixedAudioBuffer) {
+        audioEncoder = new AudioEncoder({
+          output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
+          error: () => {},
+        });
+        audioEncoder.configure({
+          codec: 'mp4a.40.2',
+          numberOfChannels: channels,
+          sampleRate,
+          bitrate: 128_000,
+        });
+
+        const ch0 = mixedAudioBuffer.getChannelData(0);
+        const ch1 =
+          mixedAudioBuffer.numberOfChannels > 1 ? mixedAudioBuffer.getChannelData(1) : ch0;
+        const chunkSize = 1024;
+        for (let offset = 0; offset < mixedAudioBuffer.length; offset += chunkSize) {
+          const len = Math.min(chunkSize, mixedAudioBuffer.length - offset);
+          const planar = new Float32Array(len * 2);
+          planar.set(ch0.subarray(offset, offset + len), 0);
+          planar.set(ch1.subarray(offset, offset + len), len);
+          const audioData = new AudioData({
+            format: 'f32-planar',
+            sampleRate,
+            numberOfFrames: len,
+            numberOfChannels: channels,
+            timestamp: Math.round((offset / sampleRate) * 1_000_000),
+            data: planar,
+          });
+          audioEncoder.encode(audioData);
+          audioData.close();
+        }
+      }
 
       for (let i = 0; i < totalFrames; i++) {
         const t = trimStartSec + i / fps;
@@ -397,6 +490,7 @@ export async function exportStudioToMp4(options: {
       }
 
       await encoder.flush();
+      if (audioEncoder) await audioEncoder.flush();
       muxer.finalize();
       const { buffer } = muxer.target;
       const blob = new Blob([buffer], { type: 'video/mp4' });

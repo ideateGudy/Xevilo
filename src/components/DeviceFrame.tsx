@@ -18,6 +18,7 @@ export const DEVICE_LABELS: Record<DeviceType, string> = {
   'ipad-pro': 'iPad Pro',
   'iphone-17-pro-max': 'iPhone 17 Pro Max',
   'android-flagship': 'Android Flagship',
+  'full-screen': 'Full Screen',
   none: 'Frameless',
 };
 
@@ -246,6 +247,10 @@ export const DeviceFrame: React.FC<DeviceFrameProps> = ({
         />
       </div>
     );
+  }
+
+  if (device === 'full-screen') {
+    return <div className="w-full h-full overflow-hidden bg-black">{renderVideo(0)}</div>;
   }
 
   // Frameless

@@ -7,6 +7,7 @@ export type DeviceType =
   | 'ipad-pro'
   | 'iphone-17-pro-max'
   | 'android-flagship'
+  | 'full-screen'
   | 'none';
 export type AspectRatio = '16:9' | '1:1' | '9:16';
 export type ExportResolution = '720p' | '1080p' | '2k' | '4k';
